@@ -598,11 +598,6 @@ def cadastrar_pagamento():
     if not exercicio or exercicio.fechado:
         flash(f'O exercício {data_pagamento.year} não está aberto para lançamentos.', 'error')
         return redirect(url_for('admin', ano=data_pagamento.year))
-    exercicio_competencia = ExercicioFinanceiro.query.get(int(competencia[:4]))
-    if not exercicio_competencia or exercicio_competencia.fechado:
-        flash(f'O exercício da competência {competencia[:4]} não está aberto.', 'error')
-        return redirect(url_for('admin', ano=int(competencia[:4])))
-
     p = Pagamento(
         unidade_id=unidade_id,
         competencia=competencia,
@@ -629,8 +624,7 @@ def cancelar_pagamento(pagamento_id):
         flash('Este pagamento já estava cancelado.', 'error')
         return redirect(url_for('admin'))
     exercicio = ExercicioFinanceiro.query.get(pagamento.data_pagamento.year)
-    exercicio_comp = ExercicioFinanceiro.query.get(int(pagamento.competencia[:4]))
-    if (exercicio and exercicio.fechado) or (exercicio_comp and exercicio_comp.fechado):
+    if exercicio and exercicio.fechado:
         flash('Não é possível cancelar lançamento vinculado a exercício fechado. Reabra o exercício primeiro.', 'error')
         return redirect(url_for('admin', ano=pagamento.data_pagamento.year))
 
