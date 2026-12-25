@@ -253,6 +253,10 @@ def index():
         }
     # Resumo do balancete do ano para exibição direta na tela inicial.
     exercicio = obter_exercicio(ano)
+    if exercicio is None and ano > 2026:
+        flash(f'O exercício {ano} ainda não pode ser aberto. Feche primeiro {ano - 1}.', 'error')
+        ano -= 1
+        exercicio = ExercicioFinanceiro.query.get(ano)
     caixa_inicial, total_receitas, total_despesas, saldo = saldo_atual_exercicio(ano, exercicio)
     return render_template(
         'dashboard.html', unidades=unidades, resumos=resumos, ano=ano,
