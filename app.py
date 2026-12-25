@@ -424,7 +424,10 @@ def cadastrar_pagamento():
         unidade_id = int(request.form['unidade_id'])
         competencia = request.form['competencia'].strip()
         data_pagamento = datetime.strptime(request.form['data_pagamento'], '%Y-%m-%d').date()
-        valor = Decimal(request.form['valor'].strip().replace('.', '').replace(',', '.'))
+        valor_raw = request.form['valor'].strip()
+        if ',' in valor_raw:
+            valor_raw = valor_raw.replace('.', '').replace(',', '.')
+        valor = Decimal(valor_raw)
         datetime.strptime(competencia, '%Y-%m')
         if valor <= 0:
             raise ValueError
