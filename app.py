@@ -392,9 +392,12 @@ def unidade(unidade_id):
 def admin():
     ano_selecionado = int(request.args.get('ano', date.today().year))
     exercicio = obter_exercicio(ano_selecionado)
-    if exercicio is None:
-        ano_selecionado = 2026
-        exercicio = ExercicioFinanceiro.query.get(2026)
+    if exercicio is None and ano_selecionado > 2026:
+        anterior = ExercicioFinanceiro.query.get(ano_selecionado - 1)
+        if not anterior or not anterior.fechado:
+            flash(f'Para selecionar {ano_selecionado}, primeiro feche o exercício {ano_selecionado - 1}.', 'error')
+            ano_selecionado = ano_selecionado - 1
+            exercicio = ExercicioFinanceiro.query.get(ano_selecionado)
     unidades = Unidade.query.order_by(Unidade.numero).all()
     # Histórico completo: inclui cancelados para manter rastreabilidade no ADM.
     pagamentos = Pagamento.query.join(Unidade).order_by(Pagamento.data_pagamento.desc(), Pagamento.id.desc()).all()
@@ -424,6 +427,8 @@ def admin():
     documentos = Documento.query.order_by(Documento.criado_em.desc(), Documento.id.desc()).all()
     caixa_inicial, receitas_ano, despesas_ano, saldo_ano = saldo_atual_exercicio(ano_selecionado, exercicio)
     anos_disponiveis = [e.ano for e in ExercicioFinanceiro.query.order_by(ExercicioFinanceiro.ano.desc()).all()]
+    if anos_disponiveis:
+        anos_disponiveis = sorted(set(anos_disponiveis + [max(anos_disponiveis) + 1]), reverse=True)
     return render_template('admin.html', unidades=unidades, pagamentos=pagamentos, despesas=despesas, documentos=documentos,
                            despesa_inicio=inicio_raw, despesa_fim=fim_raw, total_despesas=total_despesas,
                            ano_selecionado=ano_selecionado, exercicio=exercicio, anos_disponiveis=anos_disponiveis,
