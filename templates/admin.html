@@ -10,6 +10,33 @@
 <section class="panel collapsible"><div class="box-header"><button type="button" class="accordion-arrow" aria-expanded="false" aria-controls="box-importar">▶</button><span>Importar pagamentos de 2026</span></div><div id="box-importar" class="box-body" hidden><p>Usa os pagamentos da planilha informada: R$ 40,00 por pagamento, com data no dia 5. Células vazias não são lançadas e pagamentos já existentes não são duplicados.</p><form method="post" action="{{ url_for('importar_pagamentos_2026_web') }}"><button type="submit">Importar pagamentos de 2026</button></form></div></section>
 <section class="panel collapsible"><div class="box-header"><button type="button" class="accordion-arrow" aria-expanded="false" aria-controls="box-caixa">▶</button><span>Caixa inicial</span></div><div id="box-caixa" class="box-body" hidden><form method="post" action="{{ url_for('salvar_config') }}" class="inline"><label>Valor<input name="caixa_inicial" value="{{ '%.2f'|format(config.caixa_inicial)|replace('.', ',') }}"></label><button>Salvar</button></form></div></section>
 <div class="grid2"><section class="panel collapsible"><div class="box-header"><button type="button" class="accordion-arrow" aria-expanded="false" aria-controls="box-cadastro">▶</button><span>Cadastrar unidade</span></div><div id="box-cadastro" class="box-body" hidden><form method="post" action="{{ url_for('cadastrar_unidade') }}"><label>Unidade<input name="numero" placeholder="Casa 1" required></label><label>Responsável<input name="responsavel" required></label><label>Valor mensal<input name="valor_mensal" placeholder="300,00" required></label><button>Cadastrar</button></form></div></section><section class="panel collapsible"><div class="box-header"><button type="button" class="accordion-arrow" aria-expanded="false" aria-controls="box-pagamento">▶</button><span>Lançar pagamento</span></div><div id="box-pagamento" class="box-body" hidden><form method="post" action="{{ url_for('cadastrar_pagamento') }}"><label>Unidade<select name="unidade_id" required>{% for u in unidades %}<option value="{{u.id}}">{{u.numero}} — {{u.responsavel}}</option>{% endfor %}</select></label><label>Competência<input type="month" name="competencia" required></label><label>Data<input type="date" name="data_pagamento" required></label><label>Valor<input name="valor" required></label><label>Observação<input name="observacao"></label><button>Lançar pagamento</button></form></div></section></div>
+<section class="panel collapsible"><div class="box-header"><button type="button" class="accordion-arrow" aria-expanded="false" aria-controls="box-pagamentos-lancados">▶</button><span>Pagamentos lançados — consultar e cancelar</span></div><div id="box-pagamentos-lancados" class="box-body" hidden>
+<p>O histórico mostra todos os lançamentos. Pagamentos cancelados ficam registrados, mas deixam de contar no total e liberam a competência para um novo lançamento.</p>
+{% if pagamentos %}
+<div class="tablewrap"><table><thead><tr><th>Competência</th><th>Unidade</th><th>Responsável</th><th>Data do pagamento</th><th>Valor</th><th>Observação</th><th>Situação / ação</th></tr></thead><tbody>
+{% for p in pagamentos %}
+<tr>
+<td>{{ p.competencia }}</td>
+<td>{{ p.unidade.numero }}</td>
+<td>{{ p.unidade.responsavel }}</td>
+<td>{{ p.data_pagamento.strftime('%d/%m/%Y') }}</td>
+<td>R$ {{ '%.2f'|format(p.valor)|replace('.', ',') }}</td>
+<td>{{ p.observacao or '—' }}</td>
+<td>
+{% if p.cancelado %}
+<strong>Cancelado</strong>
+{% else %}
+<form method="post" action="{{ url_for('cancelar_pagamento', pagamento_id=p.id) }}" onsubmit="return confirm('Cancelar o pagamento da unidade {{ p.unidade.numero }} na competência {{ p.competencia }}? Ele deixará de contar no caixa e no balancete.')">
+<button type="submit" class="danger">Cancelar lançamento</button>
+</form>
+{% endif %}
+</td>
+</tr>
+{% endfor %}
+</tbody></table></div>
+{% else %}<p>Nenhum pagamento lançado.</p>{% endif %}
+</div></section>
+
 <section class="panel collapsible"><div class="box-header"><button type="button" class="accordion-arrow" aria-expanded="false" aria-controls="box-despesa">▶</button><span>Lançar despesa</span></div><div id="box-despesa" class="box-body" hidden>
 <form method="post" action="{{ url_for('cadastrar_despesa') }}" class="gridform">
 <label>Data<input type="date" name="data" required></label>
