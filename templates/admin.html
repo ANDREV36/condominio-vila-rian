@@ -1,4 +1,24 @@
 {% extends 'base.html' %}{% block content %}<h1>Administração</h1>
+<section class="panel">
+  <h2>Exercício financeiro</h2>
+  <form method="get" action="{{ url_for('admin', ano=ano_selecionado) }}" class="inline">
+    <label>Selecionar ano
+      <select name="ano" onchange="this.form.submit()">
+        {% for ano in anos_disponiveis %}<option value="{{ ano }}" {% if ano == ano_selecionado %}selected{% endif %}>{{ ano }}</option>{% endfor %}
+      </select>
+    </label>
+    <noscript><button type="submit">Selecionar</button></noscript>
+  </form>
+  <p><strong>{{ ano_selecionado }}</strong> — {{ 'Fechado' if exercicio and exercicio.fechado else 'Aberto' }}</p>
+  <p>Saldo inicial: R$ {{ '%.2f'|format(caixa_inicial)|replace('.', ',') }} · Receitas: R$ {{ '%.2f'|format(receitas_ano)|replace('.', ',') }} · Despesas: R$ {{ '%.2f'|format(despesas_ano)|replace('.', ',') }} · Saldo: R$ {{ '%.2f'|format(saldo_ano)|replace('.', ',') }}</p>
+  {% if exercicio and exercicio.fechado %}
+    <form method="post" action="{{ url_for('reabrir_exercicio', ano=ano_selecionado) }}" onsubmit="return confirm('Reabrir o exercício {{ ano_selecionado }} para correções?')"><button class="danger">Reabrir exercício</button></form>
+  {% elif exercicio %}
+    <form method="post" action="{{ url_for('fechar_exercicio', ano=ano_selecionado) }}" onsubmit="return confirm('Fechar definitivamente o exercício {{ ano_selecionado }} com o saldo atual?')"><button type="submit">Fechar exercício {{ ano_selecionado }}</button></form>
+  {% else %}
+    <form method="post" action="{{ url_for('abrir_exercicio', ano=ano_selecionado) }}"><button type="submit">Abrir exercício {{ ano_selecionado }}</button></form>
+  {% endif %}
+</section>
 
 <section class="panel collapsible"><div class="box-header"><button type="button" class="accordion-arrow" aria-expanded="false" aria-controls="box-unidades">▶</button><span>Unidades cadastradas</span></div><div id="box-unidades" class="box-body" hidden>
 {% if unidades %}
@@ -46,10 +66,10 @@
 </form></div></section>
 
 <section class="panel collapsible"><div class="box-header"><button type="button" class="accordion-arrow" aria-expanded="false" aria-controls="box-despesas">▶</button><span>Despesas lançadas</span></div><div id="box-despesas" class="box-body" hidden>
-<form method="get" action="{{ url_for('admin') }}" class="gridform" style="margin:12px 0">
+<form method="get" action="{{ url_for('admin', ano=ano_selecionado) }}" class="gridform" style="margin:12px 0"><input type="hidden" name="ano" value="{{ ano_selecionado }}">
 <label>Data inicial<input type="date" name="despesa_inicio" value="{{ despesa_inicio or '' }}"></label>
 <label>Data final<input type="date" name="despesa_fim" value="{{ despesa_fim or '' }}"></label>
-<div style="display:flex;gap:8px;align-items:end"><button type="submit">Filtrar</button><a href="{{ url_for('admin') }}" class="button">Limpar</a></div>
+<div style="display:flex;gap:8px;align-items:end"><button type="submit">Filtrar</button><a href="{{ url_for('admin', ano=ano_selecionado) }}" class="button">Limpar</a></div>
 </form>
 {% if despesas %}
 <p><strong>{{ despesas|length }}</strong> despesa(s) encontrada(s) — <strong>Total: R$ {{ '%.2f'|format(total_despesas)|replace('.', ',') }}</strong></p>
