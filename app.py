@@ -8,6 +8,8 @@ from flask_sqlalchemy import SQLAlchemy
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
 from io import BytesIO
+from sqlalchemy import inspect
+from sqlalchemy.exc import IntegrityError
 
 app = Flask(__name__)
 app.config['SECRET_KEY'] = os.getenv('SECRET_KEY', 'dev-change-this')
@@ -62,6 +64,7 @@ class Pagamento(db.Model):
     data_pagamento = db.Column(db.Date, nullable=False)
     valor = db.Column(db.Numeric(12, 2), nullable=False)
     observacao = db.Column(db.String(255))
+    cancelado = db.Column(db.Boolean, nullable=False, default=False, server_default='false')
     unidade = db.relationship('Unidade', backref='pagamentos')
 
 class Despesa(db.Model):
@@ -85,11 +88,46 @@ class Documento(db.Model):
     criado_em = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
 
 
+def ensure_payment_cancellation_schema():
+    """Add soft-cancellation support and enforce one active payment per unit/competence."""
+    with app.app_context():
+        inspector = inspect(db.engine)
+        columns = {column['name'] for column in inspector.get_columns('pagamento', schema=DB_SCHEMA)}
+        if 'cancelado' not in columns:
+            if IS_POSTGRES:
+                with db.engine.begin() as conn:
+                    conn.exec_driver_sql(
+                        f'ALTER TABLE "{DB_SCHEMA}"."pagamento" '
+                        'ADD COLUMN cancelado BOOLEAN NOT NULL DEFAULT FALSE'
+                    )
+            else:
+                with db.engine.begin() as conn:
+                    conn.exec_driver_sql(
+                        'ALTER TABLE pagamento ADD COLUMN cancelado BOOLEAN NOT NULL DEFAULT 0'
+                    )
+
+        # Do not attempt the unique index while historical duplicates still exist.
+        table = f'"{DB_SCHEMA}"."pagamento"' if IS_POSTGRES else '"pagamento"'
+        active = 'FALSE' if IS_POSTGRES else '0'
+        with db.engine.begin() as conn:
+            duplicate = conn.exec_driver_sql(
+                f'SELECT unidade_id, competencia FROM {table} '
+                f'WHERE cancelado = {active} '
+                'GROUP BY unidade_id, competencia HAVING COUNT(*) > 1 LIMIT 1'
+            ).first()
+            if not duplicate:
+                conn.exec_driver_sql(
+                    f'CREATE UNIQUE INDEX IF NOT EXISTS uq_pagamento_unidade_competencia_ativo '
+                    f'ON {table} (unidade_id, competencia) WHERE cancelado = {active}'
+                )
+
+
 def initialize_database_on_startup():
     """Ensure the production PostgreSQL schema and tables exist before requests."""
     with app.app_context():
         ensure_postgres_schema()
         db.create_all()
+        ensure_payment_cancellation_schema()
 
 
 # Gunicorn imports app.py without executing the __main__ block.
@@ -109,7 +147,7 @@ def admin_required(fn):
 @app.context_processor
 def globals_for_templates():
     config = Configuracao.query.first()
-    receitas = db.session.query(db.func.coalesce(db.func.sum(Pagamento.valor), 0)).scalar() or 0
+    receitas = db.session.query(db.func.coalesce(db.func.sum(Pagamento.valor), 0)).filter(Pagamento.cancelado.is_(False)).scalar() or 0
     despesas = db.session.query(db.func.coalesce(db.func.sum(Despesa.valor), 0)).scalar() or 0
     caixa = Decimal(config.caixa_inicial if config else 0) + Decimal(receitas) - Decimal(despesas)
     return {'config': config, 'caixa_atual': caixa, 'usuario_admin': session.get('admin', False)}
@@ -136,7 +174,7 @@ def index():
     resumos = {}
     for u in unidades:
         pagamentos_ano = Pagamento.query.filter(
-            Pagamento.unidade_id == u.id, Pagamento.competencia.like(f'{ano}-%')
+            Pagamento.unidade_id == u.id, Pagamento.competencia.like(f'{ano}-%'), Pagamento.cancelado.is_(False)
         ).all()
         competencias = {p.competencia for p in pagamentos_ano}
         hoje = date.today()
@@ -158,7 +196,7 @@ def index():
     inicio = date(ano, 1, 1)
     fim = date(ano, 12, 31)
     pagamentos_ano = Pagamento.query.filter(
-        Pagamento.data_pagamento >= inicio, Pagamento.data_pagamento <= fim
+        Pagamento.data_pagamento >= inicio, Pagamento.data_pagamento <= fim, Pagamento.cancelado.is_(False)
     ).all()
     despesas_ano = Despesa.query.filter(
         Despesa.data >= inicio, Despesa.data <= fim
@@ -275,7 +313,7 @@ def excluir_documento(documento_id):
 def unidade(unidade_id):
     u = Unidade.query.get_or_404(unidade_id)
     ano = int(request.args.get('ano', date.today().year))
-    pagamentos = Pagamento.query.filter_by(unidade_id=u.id).order_by(Pagamento.competencia.desc(), Pagamento.data_pagamento.desc()).all()
+    pagamentos = Pagamento.query.filter_by(unidade_id=u.id, cancelado=False).order_by(Pagamento.competencia.desc(), Pagamento.data_pagamento.desc()).all()
     pagamentos_ano = [p for p in pagamentos if p.competencia.startswith(f'{ano}-')]
     por_mes = {p.competencia: p for p in pagamentos_ano}
     meses = [
@@ -306,7 +344,8 @@ def unidade(unidade_id):
 @admin_required
 def admin():
     unidades = Unidade.query.order_by(Unidade.numero).all()
-    pagamentos = Pagamento.query.order_by(Pagamento.data_pagamento.desc()).limit(20).all()
+    # Histórico completo: inclui cancelados para manter rastreabilidade no ADM.
+    pagamentos = Pagamento.query.join(Unidade).order_by(Pagamento.data_pagamento.desc(), Pagamento.id.desc()).all()
 
     # Despesas: sem limite fixo. O filtro por período permite consultar todo o histórico.
     inicio_raw = request.args.get('despesa_inicio', '').strip()
@@ -381,16 +420,74 @@ def editar_unidade(unidade_id):
 @app.route('/admin/pagamento', methods=['POST'])
 @admin_required
 def cadastrar_pagamento():
+    try:
+        unidade_id = int(request.form['unidade_id'])
+        competencia = request.form['competencia'].strip()
+        data_pagamento = datetime.strptime(request.form['data_pagamento'], '%Y-%m-%d').date()
+        valor = Decimal(request.form['valor'].strip().replace('.', '').replace(',', '.'))
+        datetime.strptime(competencia, '%Y-%m')
+        if valor <= 0:
+            raise ValueError
+    except (KeyError, ValueError, ArithmeticError):
+        flash('Dados do pagamento inválidos. Confira competência, data e valor.', 'error')
+        return redirect(url_for('admin'))
+
+    if not Unidade.query.filter_by(id=unidade_id).first():
+        flash('Unidade não encontrada.', 'error')
+        return redirect(url_for('admin'))
+
+    existente = Pagamento.query.filter_by(
+        unidade_id=unidade_id, competencia=competencia, cancelado=False
+    ).first()
+    if existente:
+        flash(
+            f'Já existe um pagamento ativo para esta unidade na competência {competencia}. '
+            'Cancele o lançamento incorreto antes de registrar outro.',
+            'error'
+        )
+        return redirect(url_for('admin'))
+
     p = Pagamento(
-        unidade_id=int(request.form['unidade_id']),
-        competencia=request.form['competencia'],
-        data_pagamento=datetime.strptime(request.form['data_pagamento'], '%Y-%m-%d').date(),
-        valor=Decimal(request.form['valor'].replace(',', '.')),
+        unidade_id=unidade_id,
+        competencia=competencia,
+        data_pagamento=data_pagamento,
+        valor=valor,
         observacao=request.form.get('observacao')
     )
     db.session.add(p)
-    db.session.commit()
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        flash('Pagamento não lançado: já existe um lançamento para essa unidade e competência.', 'error')
+        return redirect(url_for('admin'))
     flash('Pagamento lançado.', 'success')
+    return redirect(url_for('admin'))
+
+
+@app.route('/admin/pagamento/<int:pagamento_id>/cancelar', methods=['POST'])
+@admin_required
+def cancelar_pagamento(pagamento_id):
+    pagamento = Pagamento.query.get_or_404(pagamento_id)
+    if pagamento.cancelado:
+        flash('Este pagamento já estava cancelado.', 'error')
+        return redirect(url_for('admin'))
+
+    pagamento.cancelado = True
+    try:
+        db.session.commit()
+        # When the last duplicate is canceled, this creates the DB-level unique index.
+        ensure_payment_cancellation_schema()
+    except IntegrityError:
+        db.session.rollback()
+        flash('Não foi possível cancelar o pagamento. Tente novamente.', 'error')
+        return redirect(url_for('admin'))
+
+    flash(
+        f'Lançamento da unidade {pagamento.unidade.numero}, competência '
+        f'{pagamento.competencia}, cancelado. O registro foi preservado no histórico.',
+        'success'
+    )
     return redirect(url_for('admin'))
 
 @app.route('/admin/despesa', methods=['POST'])
@@ -440,6 +537,7 @@ def excluir_despesa(despesa_id):
 def init_db():
     ensure_postgres_schema()
     db.create_all()
+    ensure_payment_cancellation_schema()
     if not Configuracao.query.first():
         db.session.add(Configuracao(nome='Condomínio Vila Rian', caixa_inicial=0))
     if not Usuario.query.filter_by(email='admin@vilaryan.local').first():
@@ -489,7 +587,7 @@ def importar_pagamentos_2026():
                 u.numero = numero
         for mes in meses:
             competencia = f'2026-{mes}'
-            if Pagamento.query.filter_by(unidade_id=u.id, competencia=competencia).first():
+            if Pagamento.query.filter_by(unidade_id=u.id, competencia=competencia, cancelado=False).first():
                 continue
             db.session.add(Pagamento(
                 unidade_id=u.id,
