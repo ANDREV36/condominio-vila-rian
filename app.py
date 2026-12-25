@@ -39,6 +39,15 @@ class Configuracao(db.Model):
     nome = db.Column(db.String(120), nullable=False, default='Condomínio Vila Rian')
     caixa_inicial = db.Column(db.Numeric(12, 2), nullable=False, default=0)
 
+class ExercicioFinanceiro(db.Model):
+    __table_args__ = table_args()
+    ano = db.Column(db.Integer, primary_key=True)
+    saldo_inicial = db.Column(db.Numeric(12, 2), nullable=False)
+    saldo_final = db.Column(db.Numeric(12, 2), nullable=True)
+    fechado = db.Column(db.Boolean, nullable=False, default=False, server_default='false')
+    fechado_em = db.Column(db.DateTime, nullable=True)
+
+
 class Usuario(db.Model):
     __table_args__ = table_args()
     id = db.Column(db.Integer, primary_key=True)
@@ -122,12 +131,61 @@ def ensure_payment_cancellation_schema():
                 )
 
 
+def calcular_movimento_exercicio(ano):
+    inicio, fim = date(ano, 1, 1), date(ano, 12, 31)
+    pagamentos = Pagamento.query.filter(
+        Pagamento.data_pagamento >= inicio, Pagamento.data_pagamento <= fim,
+        Pagamento.cancelado.is_(False)
+    ).all()
+    despesas = Despesa.query.filter(Despesa.data >= inicio, Despesa.data <= fim).all()
+    receitas = sum((Decimal(p.valor) for p in pagamentos), Decimal('0'))
+    total_despesas = sum((Decimal(d.valor) for d in despesas), Decimal('0'))
+    return receitas, total_despesas
+
+
+def obter_exercicio(ano):
+    exercicio = ExercicioFinanceiro.query.get(ano)
+    if exercicio:
+        return exercicio
+    anterior = ExercicioFinanceiro.query.get(ano - 1)
+    if not anterior or not anterior.fechado or anterior.saldo_final is None:
+        return None
+    exercicio = ExercicioFinanceiro(ano=ano, saldo_inicial=anterior.saldo_final)
+    db.session.add(exercicio)
+    db.session.commit()
+    return exercicio
+
+
+def saldo_atual_exercicio(ano, exercicio=None):
+    exercicio = exercicio or ExercicioFinanceiro.query.get(ano)
+    if exercicio:
+        inicial = Decimal(exercicio.saldo_inicial)
+    elif ano == 2026:
+        config = Configuracao.query.first()
+        inicial = Decimal(config.caixa_inicial if config else 0)
+    else:
+        anterior = ExercicioFinanceiro.query.get(ano - 1)
+        inicial = Decimal(anterior.saldo_final or 0) if anterior else Decimal('0')
+    receitas, despesas = calcular_movimento_exercicio(ano)
+    return inicial, receitas, despesas, inicial + receitas - despesas
+
+
+def inicializar_exercicios():
+    if ExercicioFinanceiro.query.get(2026):
+        return
+    config = Configuracao.query.first()
+    inicial = Decimal(config.caixa_inicial if config else 0)
+    db.session.add(ExercicioFinanceiro(ano=2026, saldo_inicial=inicial, fechado=False))
+    db.session.commit()
+
+
 def initialize_database_on_startup():
-    """Ensure the production PostgreSQL schema and tables exist before requests."""
+    """Ensure schema, tables and the first financial exercise exist."""
     with app.app_context():
         ensure_postgres_schema()
         db.create_all()
         ensure_payment_cancellation_schema()
+        inicializar_exercicios()
 
 
 # Gunicorn imports app.py without executing the __main__ block.
@@ -147,9 +205,12 @@ def admin_required(fn):
 @app.context_processor
 def globals_for_templates():
     config = Configuracao.query.first()
-    receitas = db.session.query(db.func.coalesce(db.func.sum(Pagamento.valor), 0)).filter(Pagamento.cancelado.is_(False)).scalar() or 0
-    despesas = db.session.query(db.func.coalesce(db.func.sum(Despesa.valor), 0)).scalar() or 0
-    caixa = Decimal(config.caixa_inicial if config else 0) + Decimal(receitas) - Decimal(despesas)
+    ano = date.today().year
+    exercicio = ExercicioFinanceiro.query.get(ano)
+    if exercicio:
+        _, _, _, caixa = saldo_atual_exercicio(ano, exercicio)
+    else:
+        _, _, _, caixa = saldo_atual_exercicio(ano)
     return {'config': config, 'caixa_atual': caixa, 'usuario_admin': session.get('admin', False)}
 
 @app.route('/manifest.json')
@@ -170,7 +231,7 @@ def manifest():
 @app.route('/')
 def index():
     unidades = Unidade.query.filter_by(ativa=True).order_by(Unidade.numero).all()
-    ano = int(request.args.get('ano', 2026))
+    ano = int(request.args.get('ano', date.today().year))
     resumos = {}
     for u in unidades:
         pagamentos_ano = Pagamento.query.filter(
@@ -191,19 +252,8 @@ def index():
             'em_dia': len(atrasados) == 0
         }
     # Resumo do balancete do ano para exibição direta na tela inicial.
-    config = Configuracao.query.first()
-    caixa_inicial = Decimal(config.caixa_inicial if config else 0)
-    inicio = date(ano, 1, 1)
-    fim = date(ano, 12, 31)
-    pagamentos_ano = Pagamento.query.filter(
-        Pagamento.data_pagamento >= inicio, Pagamento.data_pagamento <= fim, Pagamento.cancelado.is_(False)
-    ).all()
-    despesas_ano = Despesa.query.filter(
-        Despesa.data >= inicio, Despesa.data <= fim
-    ).all()
-    total_receitas = sum((Decimal(p.valor) for p in pagamentos_ano), Decimal('0'))
-    total_despesas = sum((Decimal(d.valor) for d in despesas_ano), Decimal('0'))
-    saldo = caixa_inicial + total_receitas - total_despesas
+    exercicio = obter_exercicio(ano)
+    caixa_inicial, total_receitas, total_despesas, saldo = saldo_atual_exercicio(ano, exercicio)
     return render_template(
         'dashboard.html', unidades=unidades, resumos=resumos, ano=ano,
         caixa_inicial=caixa_inicial, total_receitas=total_receitas,
@@ -212,9 +262,9 @@ def index():
 
 @app.route('/balancete')
 def balancete():
-    ano = int(request.args.get('ano', 2026))
-    config = Configuracao.query.first()
-    caixa_inicial = Decimal(config.caixa_inicial if config else 0)
+    ano = int(request.args.get('ano', date.today().year))
+    exercicio = obter_exercicio(ano)
+    caixa_inicial, total_receitas, total_despesas, saldo = saldo_atual_exercicio(ano, exercicio)
     inicio = date(ano, 1, 1)
     fim = date(ano, 12, 31)
     pagamentos = Pagamento.query.filter(
@@ -223,9 +273,6 @@ def balancete():
     despesas = Despesa.query.filter(
         Despesa.data >= inicio, Despesa.data <= fim
     ).order_by(Despesa.data.asc(), Despesa.id.asc()).all()
-    total_receitas = sum((Decimal(p.valor) for p in pagamentos), Decimal('0'))
-    total_despesas = sum((Decimal(d.valor) for d in despesas), Decimal('0'))
-    saldo = caixa_inicial + total_receitas - total_despesas
     receitas_por_unidade = {}
     for p in pagamentos:
         receitas_por_unidade[p.unidade_id] = receitas_por_unidade.get(p.unidade_id, Decimal('0')) + Decimal(p.valor)
@@ -343,6 +390,11 @@ def unidade(unidade_id):
 @app.route('/admin')
 @admin_required
 def admin():
+    ano_selecionado = int(request.args.get('ano', date.today().year))
+    exercicio = obter_exercicio(ano_selecionado)
+    if exercicio is None:
+        ano_selecionado = 2026
+        exercicio = ExercicioFinanceiro.query.get(2026)
     unidades = Unidade.query.order_by(Unidade.numero).all()
     # Histórico completo: inclui cancelados para manter rastreabilidade no ADM.
     pagamentos = Pagamento.query.join(Unidade).order_by(Pagamento.data_pagamento.desc(), Pagamento.id.desc()).all()
@@ -350,7 +402,10 @@ def admin():
     # Despesas: sem limite fixo. O filtro por período permite consultar todo o histórico.
     inicio_raw = request.args.get('despesa_inicio', '').strip()
     fim_raw = request.args.get('despesa_fim', '').strip()
-    query = Despesa.query
+    query = Despesa.query.filter(
+        Despesa.data >= date(ano_selecionado, 1, 1),
+        Despesa.data <= date(ano_selecionado, 12, 31)
+    )
     inicio = fim = None
     try:
         if inicio_raw:
@@ -365,13 +420,81 @@ def admin():
         query = Despesa.query
     despesas = query.order_by(Despesa.data.desc(), Despesa.id.desc()).all()
     total_despesas = sum((Decimal(d.valor) for d in despesas), Decimal('0'))
+    pagamentos = [p for p in pagamentos if p.data_pagamento.year == ano_selecionado]
     documentos = Documento.query.order_by(Documento.criado_em.desc(), Documento.id.desc()).all()
+    caixa_inicial, receitas_ano, despesas_ano, saldo_ano = saldo_atual_exercicio(ano_selecionado, exercicio)
+    anos_disponiveis = [e.ano for e in ExercicioFinanceiro.query.order_by(ExercicioFinanceiro.ano.desc()).all()]
     return render_template('admin.html', unidades=unidades, pagamentos=pagamentos, despesas=despesas, documentos=documentos,
-                           despesa_inicio=inicio_raw, despesa_fim=fim_raw, total_despesas=total_despesas)
+                           despesa_inicio=inicio_raw, despesa_fim=fim_raw, total_despesas=total_despesas,
+                           ano_selecionado=ano_selecionado, exercicio=exercicio, anos_disponiveis=anos_disponiveis,
+                           caixa_inicial=caixa_inicial, receitas_ano=receitas_ano, despesas_ano=despesas_ano, saldo_ano=saldo_ano)
+
+
+@app.route('/admin/exercicio/fechar/<int:ano>', methods=['POST'])
+@admin_required
+def fechar_exercicio(ano):
+    exercicio = ExercicioFinanceiro.query.get(ano)
+    if not exercicio:
+        flash('Exercício não encontrado.', 'error')
+        return redirect(url_for('admin', ano=ano))
+    if exercicio.fechado:
+        flash('Este exercício já está fechado.', 'error')
+        return redirect(url_for('admin', ano=ano))
+    proximo = ExercicioFinanceiro.query.get(ano + 1)
+    if proximo:
+        flash('Existe um exercício posterior cadastrado. Reabra ou revise a sequência antes de fechar.', 'error')
+        return redirect(url_for('admin', ano=ano))
+    _, _, _, saldo = saldo_atual_exercicio(ano, exercicio)
+    exercicio.saldo_final = saldo
+    exercicio.fechado = True
+    exercicio.fechado_em = datetime.utcnow()
+    db.session.commit()
+    flash(f'Exercício {ano} fechado. Saldo final: R$ {saldo:.2f}. O próximo ano poderá ser aberto com esse saldo.', 'success')
+    return redirect(url_for('admin', ano=ano))
+
+
+@app.route('/admin/exercicio/abrir/<int:ano>', methods=['POST'])
+@admin_required
+def abrir_exercicio(ano):
+    if ExercicioFinanceiro.query.get(ano):
+        flash('Este exercício já existe.', 'error')
+        return redirect(url_for('admin', ano=ano))
+    anterior = ExercicioFinanceiro.query.get(ano - 1)
+    if not anterior or not anterior.fechado or anterior.saldo_final is None:
+        flash(f'Para abrir {ano}, primeiro feche o exercício {ano - 1}.', 'error')
+        return redirect(url_for('admin', ano=ano - 1))
+    novo = ExercicioFinanceiro(ano=ano, saldo_inicial=anterior.saldo_final, fechado=False)
+    db.session.add(novo)
+    db.session.commit()
+    flash(f'Exercício {ano} aberto com saldo inicial de R$ {Decimal(novo.saldo_inicial):.2f}.', 'success')
+    return redirect(url_for('admin', ano=ano))
+
+
+@app.route('/admin/exercicio/reabrir/<int:ano>', methods=['POST'])
+@admin_required
+def reabrir_exercicio(ano):
+    exercicio = ExercicioFinanceiro.query.get_or_404(ano)
+    posterior = ExercicioFinanceiro.query.filter(ExercicioFinanceiro.ano > ano).first()
+    if posterior:
+        flash('Não é possível reabrir este exercício enquanto existir exercício posterior. Reabra primeiro o último exercício.', 'error')
+        return redirect(url_for('admin', ano=ano))
+    if not exercicio.fechado:
+        flash('Este exercício já está aberto.', 'error')
+        return redirect(url_for('admin', ano=ano))
+    exercicio.fechado = False
+    exercicio.saldo_final = None
+    exercicio.fechado_em = None
+    db.session.commit()
+    flash(f'Exercício {ano} reaberto para correções. Feche-o novamente após concluir.', 'success')
+    return redirect(url_for('admin', ano=ano))
+
 
 @app.route('/admin/configuracao', methods=['POST'])
 @admin_required
 def salvar_config():
+    if ExercicioFinanceiro.query.get(2026):
+        flash('O saldo inicial de 2026 já está registrado no exercício e não pode ser alterado por esta tela.', 'error')
+        return redirect(url_for('admin', ano=2026))
     config = Configuracao.query.first()
     if not config:
         config = Configuracao(nome='Condomínio Vila Rian')
@@ -450,6 +573,15 @@ def cadastrar_pagamento():
         )
         return redirect(url_for('admin'))
 
+    exercicio = ExercicioFinanceiro.query.get(data_pagamento.year)
+    if not exercicio or exercicio.fechado:
+        flash(f'O exercício {data_pagamento.year} não está aberto para lançamentos.', 'error')
+        return redirect(url_for('admin', ano=data_pagamento.year))
+    exercicio_competencia = ExercicioFinanceiro.query.get(int(competencia[:4]))
+    if not exercicio_competencia or exercicio_competencia.fechado:
+        flash(f'O exercício da competência {competencia[:4]} não está aberto.', 'error')
+        return redirect(url_for('admin', ano=int(competencia[:4])))
+
     p = Pagamento(
         unidade_id=unidade_id,
         competencia=competencia,
@@ -475,6 +607,11 @@ def cancelar_pagamento(pagamento_id):
     if pagamento.cancelado:
         flash('Este pagamento já estava cancelado.', 'error')
         return redirect(url_for('admin'))
+    exercicio = ExercicioFinanceiro.query.get(pagamento.data_pagamento.year)
+    exercicio_comp = ExercicioFinanceiro.query.get(int(pagamento.competencia[:4]))
+    if (exercicio and exercicio.fechado) or (exercicio_comp and exercicio_comp.fechado):
+        flash('Não é possível cancelar lançamento vinculado a exercício fechado. Reabra o exercício primeiro.', 'error')
+        return redirect(url_for('admin', ano=pagamento.data_pagamento.year))
 
     pagamento.cancelado = True
     try:
@@ -496,8 +633,13 @@ def cancelar_pagamento(pagamento_id):
 @app.route('/admin/despesa', methods=['POST'])
 @admin_required
 def cadastrar_despesa():
+    data_despesa = datetime.strptime(request.form['data'], '%Y-%m-%d').date()
+    exercicio = ExercicioFinanceiro.query.get(data_despesa.year)
+    if not exercicio or exercicio.fechado:
+        flash(f'O exercício {data_despesa.year} não está aberto para lançamentos.', 'error')
+        return redirect(url_for('admin', ano=data_despesa.year))
     d = Despesa(
-        data=datetime.strptime(request.form['data'], '%Y-%m-%d').date(),
+        data=data_despesa,
         categoria='',
         descricao=request.form['descricao'].strip(),
         fornecedor=request.form.get('fornecedor'),
@@ -514,7 +656,13 @@ def cadastrar_despesa():
 def editar_despesa(despesa_id):
     d = Despesa.query.get_or_404(despesa_id)
     try:
-        d.data = datetime.strptime(request.form['data'], '%Y-%m-%d').date()
+        nova_data = datetime.strptime(request.form['data'], '%Y-%m-%d').date()
+        exercicio_antigo = ExercicioFinanceiro.query.get(d.data.year)
+        exercicio_novo = ExercicioFinanceiro.query.get(nova_data.year)
+        if (exercicio_antigo and exercicio_antigo.fechado) or not exercicio_novo or exercicio_novo.fechado:
+            flash('Não é possível alterar despesa de exercício fechado ou não aberto.', 'error')
+            return redirect(url_for('admin', ano=d.data.year))
+        d.data = nova_data
         d.descricao = request.form['descricao'].strip()
         d.valor = Decimal(request.form['valor'].replace('.', '').replace(',', '.'))
     except Exception:
@@ -531,6 +679,10 @@ def editar_despesa(despesa_id):
 @admin_required
 def excluir_despesa(despesa_id):
     d = Despesa.query.get_or_404(despesa_id)
+    exercicio = ExercicioFinanceiro.query.get(d.data.year)
+    if exercicio and exercicio.fechado:
+        flash('Não é possível excluir despesa de exercício fechado. Reabra o exercício primeiro.', 'error')
+        return redirect(url_for('admin', ano=d.data.year))
     db.session.delete(d)
     db.session.commit()
     flash('Despesa excluída com sucesso.', 'success')
@@ -659,4 +811,5 @@ if __name__ == '__main__':
         if config:
             config.nome = 'Condomínio Vila Rian'
             db.session.commit()
+        inicializar_exercicios()
     app.run(host='0.0.0.0', port=5000, debug=True)
