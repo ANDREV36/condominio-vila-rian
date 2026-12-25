@@ -218,7 +218,7 @@ def balancete():
     inicio = date(ano, 1, 1)
     fim = date(ano, 12, 31)
     pagamentos = Pagamento.query.filter(
-        Pagamento.data_pagamento >= inicio, Pagamento.data_pagamento <= fim
+        Pagamento.data_pagamento >= inicio, Pagamento.data_pagamento <= fim, Pagamento.cancelado.is_(False)
     ).all()
     despesas = Despesa.query.filter(
         Despesa.data >= inicio, Despesa.data <= fim
@@ -633,7 +633,7 @@ def importar_pagamentos_2026_web():
             u.numero = numero
         for mes in meses:
             competencia = f'2026-{mes}'
-            if Pagamento.query.filter_by(unidade_id=u.id, competencia=competencia).first():
+            if Pagamento.query.filter_by(unidade_id=u.id, competencia=competencia, cancelado=False).first():
                 continue
             db.session.add(Pagamento(
                 unidade_id=u.id,
