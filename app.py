@@ -232,6 +232,11 @@ def manifest():
 def index():
     unidades = Unidade.query.filter_by(ativa=True).order_by(Unidade.numero).all()
     ano = int(request.args.get('ano', date.today().year))
+    exercicio = obter_exercicio(ano)
+    if exercicio is None and ano > 2026:
+        flash(f'O exercício {ano} ainda não pode ser aberto. Feche primeiro {ano - 1}.', 'error')
+        ano -= 1
+        exercicio = ExercicioFinanceiro.query.get(ano)
     resumos = {}
     for u in unidades:
         pagamentos_ano = Pagamento.query.filter(
@@ -252,11 +257,6 @@ def index():
             'em_dia': len(atrasados) == 0
         }
     # Resumo do balancete do ano para exibição direta na tela inicial.
-    exercicio = obter_exercicio(ano)
-    if exercicio is None and ano > 2026:
-        flash(f'O exercício {ano} ainda não pode ser aberto. Feche primeiro {ano - 1}.', 'error')
-        ano -= 1
-        exercicio = ExercicioFinanceiro.query.get(ano)
     caixa_inicial, total_receitas, total_despesas, saldo = saldo_atual_exercicio(ano, exercicio)
     return render_template(
         'dashboard.html', unidades=unidades, resumos=resumos, ano=ano,
@@ -268,6 +268,10 @@ def index():
 def balancete():
     ano = int(request.args.get('ano', date.today().year))
     exercicio = obter_exercicio(ano)
+    if exercicio is None and ano > 2026:
+        flash(f'O exercício {ano} ainda não pode ser aberto. Feche primeiro {ano - 1}.', 'error')
+        ano -= 1
+        exercicio = ExercicioFinanceiro.query.get(ano)
     caixa_inicial, total_receitas, total_despesas, saldo = saldo_atual_exercicio(ano, exercicio)
     inicio = date(ano, 1, 1)
     fim = date(ano, 12, 31)
@@ -424,7 +428,10 @@ def admin():
     except ValueError:
         flash('Filtro de data inválido.', 'error')
         inicio = fim = None
-        query = Despesa.query
+        query = Despesa.query.filter(
+            Despesa.data >= date(ano_selecionado, 1, 1),
+            Despesa.data <= date(ano_selecionado, 12, 31)
+        )
     despesas = query.order_by(Despesa.data.desc(), Despesa.id.desc()).all()
     total_despesas = sum((Decimal(d.valor) for d in despesas), Decimal('0'))
     pagamentos = [p for p in pagamentos if p.data_pagamento.year == ano_selecionado]
@@ -769,6 +776,10 @@ def importar_pagamentos_2026():
 @admin_required
 def importar_pagamentos_2026_web():
     # Mantém a importação segura/idempotente também pela tela administrativa.
+    exercicio = ExercicioFinanceiro.query.get(2026)
+    if exercicio and exercicio.fechado:
+        flash('O exercício 2026 está fechado. Reabra-o antes de importar pagamentos.', 'error')
+        return redirect(url_for('admin', ano=2026))
     dados = [
         ('1', 'Paula', ['01','02','03','04','05','06']),
         ('2', 'Maurício', ['01','02','03','04','05']),
