@@ -456,14 +456,20 @@ def fechar_exercicio(ano):
     if exercicio.fechado:
         flash('Este exercício já está fechado.', 'error')
         return redirect(url_for('admin', ano=ano))
+    anterior = ExercicioFinanceiro.query.get(ano - 1)
+    if ano > 2026 and (not anterior or not anterior.fechado):
+        flash(f'Feche primeiro o exercício {ano - 1}.', 'error')
+        return redirect(url_for('admin', ano=ano - 1))
     proximo = ExercicioFinanceiro.query.get(ano + 1)
-    if proximo:
-        flash('Existe um exercício posterior cadastrado. Reabra ou revise a sequência antes de fechar.', 'error')
-        return redirect(url_for('admin', ano=ano))
+    if proximo and proximo.fechado:
+        flash(f'Reabra primeiro o exercício posterior {ano + 1} para recalcular a sequência.', 'error')
+        return redirect(url_for('admin', ano=ano + 1))
     _, _, _, saldo = saldo_atual_exercicio(ano, exercicio)
     exercicio.saldo_final = saldo
     exercicio.fechado = True
     exercicio.fechado_em = datetime.utcnow()
+    if proximo:
+        proximo.saldo_inicial = saldo
     db.session.commit()
     flash(f'Exercício {ano} fechado. Saldo final: R$ {saldo:.2f}. O próximo ano poderá ser aberto com esse saldo.', 'success')
     return redirect(url_for('admin', ano=ano))
@@ -490,18 +496,17 @@ def abrir_exercicio(ano):
 @admin_required
 def reabrir_exercicio(ano):
     exercicio = ExercicioFinanceiro.query.get_or_404(ano)
-    posterior = ExercicioFinanceiro.query.filter(ExercicioFinanceiro.ano > ano).first()
-    if posterior:
-        flash('Não é possível reabrir este exercício enquanto existir exercício posterior. Reabra primeiro o último exercício.', 'error')
-        return redirect(url_for('admin', ano=ano))
     if not exercicio.fechado:
         flash('Este exercício já está aberto.', 'error')
         return redirect(url_for('admin', ano=ano))
-    exercicio.fechado = False
-    exercicio.saldo_final = None
-    exercicio.fechado_em = None
+    # Reabre também os exercícios seguintes para exigir novo fechamento em sequência.
+    posteriores = ExercicioFinanceiro.query.filter(ExercicioFinanceiro.ano >= ano).order_by(ExercicioFinanceiro.ano.asc()).all()
+    for item in posteriores:
+        item.fechado = False
+        item.saldo_final = None
+        item.fechado_em = None
     db.session.commit()
-    flash(f'Exercício {ano} reaberto para correções. Feche-o novamente após concluir.', 'success')
+    flash(f'Exercício {ano} e os exercícios posteriores foram reabertos. Faça as correções e feche novamente em ordem cronológica.', 'success')
     return redirect(url_for('admin', ano=ano))
 
 
